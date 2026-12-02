@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- When agents block removing an account or signing in to it again, the dialog lists them and can move each idle one to another account, archive it, or clear its selection, then remove the account or start sign-in. Running, starting and switching agents are not touched, and nothing new can start on the account while it is being freed.
+
 ### Fixed
 
 - Signing in again to an account, or removing it, is no longer refused forever when only archived agents use it. Either action now releases the account from archived agents whose CLI has stopped; such an agent resumes on **Current CLI**. Archived agents no longer count against the account in Accounts. An archived agent whose CLI still runs keeps the account, and the error now says so.

@@ -102,7 +102,7 @@ To keep the default binding, for example when one provider holds both work and p
 
 Limits come from the plugin's last reading, so creating an agent does not wait for a provider's limits. It does run the official sign-in check for the default, and for each further account it tries.
 
-Before signing in again, switch agents away from that profile. To remove a managed account, clear its default and all current or pending selections first. Removal asks for confirmation. Archived agents keep their account for resume until you sign in to it again or remove it; that releases the account from them once their CLI has stopped. A released agent resumes on **Current CLI** and can be switched from the composer. **Current CLI** accounts cannot be removed.
+Before signing in again, switch agents away from that profile. When agents block removal or **Sign in again**, the dialog lists each one with its state. Choose **Move to** another account, **Archive**, or **Clear selection** for each idle agent, then **Move agents and remove** or **Move agents and sign in again**. Running, starting and switching agents are left alone, and the account is removed or signed in again only when no agent still uses it. To remove a managed account, clear its default and all current or pending selections first. Removal asks for confirmation. Archived agents keep their account for resume until you sign in to it again or remove it; that releases the account from them once their CLI has stopped. A released agent resumes on **Current CLI** and can be switched from the composer. **Current CLI** accounts cannot be removed.
 
 ### Start an agent on a chosen account
 
