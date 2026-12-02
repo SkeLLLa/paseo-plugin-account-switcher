@@ -873,3 +873,239 @@ describe("native reload", () => {
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/broken-agent with paseo failed \(code 1\): .* Error: Cannot find module '\/agent'$/));
   });
 });
+
+describe("guided release of an account's agents", () => {
+  type Live = { status?: string; activeTurn?: unknown; archivedAt?: string | null } | null;
+  const exitedPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  // A host whose agents report `live`, keyed by agent; every bound agent is listed so reconciliation keeps it.
+  // `unlisted`: agents Paseo has not registered yet.
+  function releaseHost(controller: AccountController, live: Record<string, Live>, options: { archive?: boolean; reload?: (agentId: string) => Promise<void>; unlisted?: string[] } = {}) {
+    const archive = vi.fn(async (agentId: string) => { const state = live[agentId]; if (state) state.archivedAt = "2026-11-30T00:00:00Z"; return { archivedAt: "2026-11-30T00:00:00Z" }; });
+    const refresh = vi.fn(async (agentId: string) => {
+      const state = live[agentId];
+      return state === null ? null : { agent: { provider: "codex", status: "idle", activeTurn: null, pendingPermissions: [], archivedAt: null, title: `Chat ${agentId}`, ...state } };
+    });
+    // The reload Paseo 0.14 offers: the launcher writes its receipt for the binding's new launch, from a CLI that has exited.
+    const reload = options.reload ?? (async (agentId: string) => {
+      const binding = (await controller.store.read()).bindings.find(b => b.agentId === agentId)!;
+      await receiptFor(controller, agentId, { accountId: binding.launchAccountId, launchToken: binding.launchToken, pid: exitedPid() });
+    });
+    const api = { agents: {
+      list: async () => completeAgentPage(Object.keys(live).filter(id => !options.unlisted?.includes(id))),
+      ref: (agentId: string) => ({ refresh: () => refresh(agentId), reload: () => reload(agentId), ...(options.archive === false ? {} : { archive: () => archive(agentId) }) }),
+    } } as unknown as PaseoApi;
+    return { api, archive, refresh };
+  }
+  async function receiptFor(controller: AccountController, agentId: string, fields: Record<string, unknown>) {
+    await mkdir(join(controller.store.root, "receipts"), { recursive: true });
+    await writeFile(join(controller.store.root, "receipts", `${encodeURIComponent(agentId)}.json`), JSON.stringify({ accountId: null, launchToken: null, pid: exitedPid(), at: new Date().toISOString(), ...fields }));
+  }
+  async function bind(controller: AccountController, agentId: string, fields: Record<string, unknown>) {
+    await controller.store.change(r => { r.bindings.push({ agentId, provider: "codex", currentAccountId: null, pendingAccountId: null, status: "ready", error: null, launchAccountId: null, launchToken: null, registrationObserved: true, ...fields }); });
+  }
+  async function released() {
+    const { controller, account } = await fixture();
+    const other = await controller.store.add("codex", "Other");
+    await controller.store.change(r => { r.integration.enabled = true; for (const a of r.accounts) a.authStatus = "ready"; });
+    controller.releaseTiming = { archiveWaitMs: 400, pollMs: 20 };
+    return { controller, account, other };
+  }
+  const on = (id: string) => ({ currentAccountId: id, launchAccountId: id });
+  const bindingOf = async (controller: AccountController, agentId: string) => (await controller.store.read()).bindings.find(b => b.agentId === agentId);
+
+  it("classifies every agent that holds the account and offers only what can release it", async () => {
+    const { controller, account, other } = await released();
+    await bind(controller, "idle", on(account.id));
+    await bind(controller, "busy", on(account.id));
+    await bind(controller, "creating", { launchAccountId: account.id, registrationObserved: false });
+    await bind(controller, "switching", { ...on(account.id), status: "switching" });
+    await bind(controller, "unknown", on(account.id));
+    await bind(controller, "archived-agent", on(account.id));
+    await bind(controller, "pending", { ...on(other.id), pendingAccountId: account.id });
+    await bind(controller, "elsewhere", on(other.id));
+    const { api } = releaseHost(controller, { idle: {}, busy: { status: "running" }, creating: {}, switching: {}, unknown: null, "archived-agent": { archivedAt: "2026-11-30T00:00:00Z" }, pending: { status: "running" }, elsewhere: {} }, { unlisted: ["creating"] });
+    const plan = await controller.releasePlan(api, account.id);
+    expect(plan.targets).toEqual([{ accountId: "system-codex", label: "Current CLI · Codex" }, { accountId: other.id, label: "Other" }]);
+    expect(Object.fromEntries(plan.agents.map(item => [item.agentId, [item.role, item.state, item.actions, item.blocksSignIn]]))).toEqual({
+      idle: ["current", "idle", ["switch", "archive"], true],
+      busy: ["current", "busy", [], true],
+      creating: ["launching", "creating", [], true],
+      switching: ["current", "switching", [], true],
+      unknown: ["current", "unknown", [], true],
+      "archived-agent": ["current", "archived", [], true],
+      // A selection runs nothing on the profile, so even a running agent's can be cleared.
+      pending: ["pending", "busy", ["clearPending"], false],
+    });
+    expect(plan.agents.filter(item => !item.actions.length).every(item => item.reason)).toBe(true);
+    expect(plan.agents.find(item => item.agentId === "idle")?.title).toBe("Chat idle");
+  });
+  it("offers no archive on a host without the SDK's archive, and says so when nothing else can move the agent", async () => {
+    const { controller, account } = await fixture();
+    await controller.store.change(r => { for (const a of r.accounts) a.authStatus = "needs_auth"; });
+    await bind(controller, "idle", on(account.id));
+    const plan = await controller.releasePlan(releaseHost(controller, { idle: {} }, { archive: false }).api, account.id);
+    expect(plan.targets).toEqual([]);
+    expect(plan.agents).toEqual([expect.objectContaining({ state: "idle", actions: [], reason: "No other signed-in account to move it to." })]);
+  });
+  it("refuses a plan or release for the Current CLI and for an unknown account", async () => {
+    const { controller } = await released();
+    const { api } = releaseHost(controller, {});
+    await expect(controller.releasePlan(api, "system-codex")).rejects.toThrow(SwitchRefusal);
+    await expect(controller.releaseAccount(api, "missing", [{ agentId: "a", action: "archive" }])).rejects.toThrow("Account not found.");
+  });
+
+  it("moves an agent to another account, clears a selection, and the account can then be removed", async () => {
+    const { controller, account, other } = await released();
+    await bind(controller, "moving", on(account.id));
+    await bind(controller, "selected", { ...on(other.id), pendingAccountId: account.id });
+    const { api } = releaseHost(controller, { moving: {}, selected: {} });
+    const switched = vi.fn();
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "moving", action: "switch", toAccountId: other.id }, { agentId: "selected", action: "clearPending" }], "remove", switched);
+    expect(result).toEqual({ released: true, results: [{ agentId: "moving", outcome: "released", error: null }, { agentId: "selected", outcome: "released", error: null }] });
+    expect(switched).toHaveBeenCalledExactlyOnceWith("moving", account.id, other.id);
+    expect(await bindingOf(controller, "moving")).toMatchObject({ currentAccountId: other.id, launchAccountId: other.id, status: "ready" });
+    expect(await bindingOf(controller, "selected")).toMatchObject({ currentAccountId: other.id, pendingAccountId: null });
+    await controller.remove(account.id, api);
+    expect((await controller.store.read()).accounts.some(a => a.id === account.id)).toBe(false);
+  });
+  it("reports the account still held when the new account never confirms the launch", async () => {
+    const { controller, account, other } = await released();
+    await bind(controller, "moving", on(account.id));
+    // The reload reaches no launcher, so no receipt ever names the new launch.
+    const { api } = releaseHost(controller, { moving: {} }, { reload: async () => {} });
+    (controller.switcher(api) as unknown as { receiptTimeoutMs: number }).receiptTimeoutMs = 100;
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "moving", action: "switch", toAccountId: other.id }]);
+    expect(result.released).toBe(false);
+    expect(result.results).toEqual([{ agentId: "moving", outcome: "failed", error: expect.any(String) }]);
+    const kept = (await bindingOf(controller, "moving"))!;
+    expect([kept.currentAccountId, kept.launchAccountId]).toContain(account.id);
+    await expect(controller.remove(account.id, api)).rejects.toThrow(/used by an agent/);
+  });
+  it("skips an agent that started running since the plan, without touching it", async () => {
+    const { controller, account, other } = await released();
+    await bind(controller, "moving", on(account.id));
+    const { api, archive } = releaseHost(controller, { moving: { status: "running" } });
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "moving", action: "archive" }]);
+    expect(result).toEqual({ released: false, results: [{ agentId: "moving", outcome: "skipped", error: "Running — wait for it to finish." }] });
+    expect(archive).not.toHaveBeenCalled();
+    await expect(controller.releaseAccount(api, account.id, [{ agentId: "moving", action: "switch", toAccountId: other.id }, { agentId: "moving", action: "archive" }])).rejects.toThrow("Name each agent once.");
+  });
+
+  it("drops an archived agent's binding only once Paseo reports it stopped and its CLI has exited", async () => {
+    const { controller, account } = await released();
+    await bind(controller, "archiving", on(account.id));
+    // The CLI keeps running for a few polls after the archive, as the agent winds down.
+    await receiptFor(controller, "archiving", { pid: process.pid });
+    const live: Record<string, Live> = { archiving: {} };
+    const { api, archive, refresh } = releaseHost(controller, live);
+    let polls = 0;
+    refresh.mockImplementation(async () => {
+      polls++;
+      if (polls === 3) { live.archiving!.status = "running"; }
+      if (polls === 5) { live.archiving!.status = "closed"; }
+      if (polls === 7) await receiptFor(controller, "archiving", { pid: exitedPid() });
+      if (polls < 7) expect(await bindingOf(controller, "archiving")).toBeDefined();
+      return { agent: { provider: "codex", status: "idle", activeTurn: null, pendingPermissions: [], archivedAt: null, title: "Chat archiving", ...live.archiving } };
+    });
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }]);
+    expect(archive).toHaveBeenCalledOnce();
+    expect(polls).toBeGreaterThanOrEqual(7);
+    expect(result).toEqual({ released: true, results: [{ agentId: "archiving", outcome: "released", error: null }] });
+    expect(await bindingOf(controller, "archiving")).toBeUndefined();
+  });
+  it("keeps the binding and skips the agent when its CLI does not stop in time", async () => {
+    const { controller, account } = await released();
+    await bind(controller, "archiving", on(account.id));
+    await receiptFor(controller, "archiving", { pid: process.pid });
+    const { api, archive } = releaseHost(controller, { archiving: {} });
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }]);
+    expect(archive).toHaveBeenCalledOnce();
+    expect(result).toEqual({ released: false, results: [{ agentId: "archiving", outcome: "skipped", error: expect.stringContaining("not confirmed it stopped") }] });
+    expect(await bindingOf(controller, "archiving")).toBeDefined();
+  });
+  it("keeps a binding that changed while its agent was being archived", async () => {
+    const { controller, account } = await released();
+    await bind(controller, "archiving", on(account.id));
+    const live: Record<string, Live> = { archiving: {} };
+    const { api, archive } = releaseHost(controller, live);
+    archive.mockImplementation(async () => {
+      live.archiving!.archivedAt = "2026-11-30T00:00:00Z";
+      await controller.store.change(r => { r.bindings.find(b => b.agentId === "archiving")!.pendingAccountId = "system-codex"; });
+      return { archivedAt: "2026-11-30T00:00:00Z" };
+    });
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }]);
+    expect(result).toEqual({ released: false, results: [{ agentId: "archiving", outcome: "skipped", error: expect.stringContaining("changed meanwhile") }] });
+    expect(await bindingOf(controller, "archiving")).toMatchObject({ currentAccountId: account.id, pendingAccountId: "system-codex" });
+  });
+  it("hides an unexpected failure behind a generic message and logs its cause", async () => {
+    const { controller, account } = await released();
+    await bind(controller, "archiving", on(account.id));
+    const { api, archive } = releaseHost(controller, { archiving: {} });
+    archive.mockRejectedValueOnce(new Error("EACCES: /profiles/secret"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }]);
+      expect(result.results).toEqual([{ agentId: "archiving", outcome: "failed", error: "The release failed; the plugin log has details." }]);
+      expect(log.mock.calls.flat().join(" ")).toContain("EACCES");
+    } finally { log.mockRestore(); }
+  });
+
+  it("while it runs, refuses a second release, new agents, switches, sign-in and removal onto the account", async () => {
+    const { controller, account, other } = await released();
+    controller.releaseTiming = { archiveWaitMs: 5_000, pollMs: 20 };
+    await bind(controller, "archiving", on(account.id));
+    await bind(controller, "bystander", on(other.id));
+    await receiptFor(controller, "archiving", { pid: process.pid });
+    const { api } = releaseHost(controller, { archiving: {}, bystander: {} });
+    const running = controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }]);
+    // Claimed synchronously, before the release's first await.
+    expect(controller.isDraining(account.id)).toBe(true);
+    expect(controller.isDraining(other.id)).toBe(false);
+    await expect(controller.releaseAccount(api, account.id, [{ agentId: "archiving", action: "archive" }])).rejects.toThrow("already being moved off");
+    const switcher = controller.switcher(api);
+    await expect(switcher.switchTo("bystander", account.id)).rejects.toThrow("being moved off this account");
+    await expect(switcher.bindNewAgent("new-named", "codex", null, account.id)).rejects.toThrow("being moved off");
+    await controller.setDefault("codex", account.id);
+    await expect(switcher.bindNewAgent("new-default", "codex")).resolves.toMatchObject({ reason: "releasing" });
+    expect((await bindingOf(controller, "new-default"))?.launchAccountId).not.toBe(account.id);
+    await controller.setDefault("codex", null);
+    await expect(controller.login(api, account.id)).rejects.toThrow("still being moved off");
+    await expect(controller.startLogin(api, account.id)).rejects.toThrow("still being moved off");
+    await expect(controller.remove(account.id, api)).rejects.toThrow("still being moved off");
+    expect((await bindingOf(controller, "bystander"))?.currentAccountId).toBe(other.id);
+    await receiptFor(controller, "archiving", { pid: exitedPid() });
+    await expect(running).resolves.toMatchObject({ released: true });
+    expect(controller.isDraining(account.id)).toBe(false);
+  });
+  it("releases for sign-in, after which sign-in starts though a mere selection of the account remains", async () => {
+    const { controller, account, other } = await released();
+    await bind(controller, "moving", on(account.id));
+    await bind(controller, "selected", { ...on(other.id), pendingAccountId: account.id });
+    const { api } = releaseHost(controller, { moving: {}, selected: {} });
+    await expect(controller.login(api, account.id)).rejects.toThrow(/Switch agents away/);
+    const result = await controller.releaseAccount(api, account.id, [{ agentId: "moving", action: "switch", toAccountId: "system-codex" }], "signIn");
+    expect(result).toEqual({ released: true, results: [{ agentId: "moving", outcome: "released", error: null }] });
+    const start = vi.spyOn((controller as unknown as { logins: { start: (...args: unknown[]) => Promise<unknown> } }).logins, "start")
+      .mockImplementation(async (...args) => { await (args.at(-1) as () => Promise<void>)(); return { status: "pending" }; });
+    await expect(controller.startLogin(api, account.id)).resolves.toMatchObject({ status: "pending" });
+    expect(start).toHaveBeenCalledOnce();
+    // The selection keeps removal refused, so a release for removal would not report the account free.
+    expect((await bindingOf(controller, "selected"))?.pendingAccountId).toBe(account.id);
+  });
+  it("refuses a release while sign-in to the account is being prepared", async () => {
+    const { controller, account } = await released();
+    const { api } = releaseHost(controller, {});
+    (controller as unknown as { startingLogins: Set<string> }).startingLogins.add(account.id);
+    await expect(controller.releaseAccount(api, account.id, [{ agentId: "a", action: "archive" }])).rejects.toThrow("Sign-in to this account is being prepared");
+    expect(controller.isDraining(account.id)).toBe(false);
+  });
+  it("frees the account when a release is refused, and refuses one while sign-in is open", async () => {
+    const { controller, account } = await released();
+    const { api } = releaseHost(controller, {});
+    await expect(controller.releaseAccount(api, account.id, [{ agentId: "a", action: "archive" }, { agentId: "a", action: "clearPending" }])).rejects.toThrow(SwitchRefusal);
+    expect(controller.isDraining(account.id)).toBe(false);
+    await controller.store.change(r => { accountFrom(r, account.id).loginToken = "login-token"; });
+    await expect(controller.releaseAccount(api, account.id, [{ agentId: "a", action: "archive" }])).rejects.toThrow("Finish or cancel the sign-in");
+    expect(controller.isDraining(account.id)).toBe(false);
+  });
+});

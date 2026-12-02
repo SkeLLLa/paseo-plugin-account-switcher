@@ -26,6 +26,10 @@ const controller = vi.hoisted(() => {
   const checksEnabled = vi.fn(async () => true);
   // Agents whose launch receipt matches their binding. Like the controller, `accountOf` confirms such a launch for good.
   const receipts = new Set<string>();
+  // Accounts a release is moving agents off.
+  const draining = new Set<string>();
+  const releasePlan = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ agents: [], targets: [] }));
+  const releaseAccount = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ results: [], released: true }));
   const accountOf = vi.fn(async (_paseo: unknown, agentId: string, provider: string, state: typeof registry = registry) => {
     const bound = state.bindings.find(b => b.agentId === agentId);
     if (!bound) return state.accounts.find(a => a.source === "system" && a.provider === provider)?.id ?? null;
@@ -35,9 +39,10 @@ const controller = vi.hoisted(() => {
     return bound.launchAccountId;
   });
   return {
-    bindNewAgent, apply, prepare, switchTo, read, change, refresh, readings, list, cached, checksEnabled, receipts, accountOf, registry,
+    bindNewAgent, apply, prepare, switchTo, read, change, refresh, readings, list, cached, checksEnabled, receipts, accountOf, registry, draining, releasePlan, releaseAccount,
     instance: { ready: Promise.resolve(), ensureRuntime: vi.fn(async () => {}), switcher: () => ({ bindNewAgent, apply, prepare, switchTo }), close: vi.fn(async () => {}),
-      observeAgentRegistration: vi.fn(), store: { read, change }, usage: { refresh, list, checksEnabled }, accountOf },
+      observeAgentRegistration: vi.fn(), store: { read, change }, usage: { refresh, list, checksEnabled }, accountOf,
+      isDraining: (id: string) => draining.has(id), releasePlan, releaseAccount },
   };
 });
 vi.mock("../server/controller", () => ({ AccountController: function AccountController() { return controller.instance; } }));
@@ -333,6 +338,23 @@ describe("a turn that fails on a used-up account", () => {
       data: { rowId, state: "offered", from: "Work", fromId: "work", to: "Second", toId: "second", resetsAt, error: null } } }]);
     expect(controller.apply).not.toHaveBeenCalled();
     expect(sent).toEqual([]);
+  });
+  it("offers no account that agents are being moved off", async () => {
+    controller.draining.add("second");
+    try {
+      readings(reading("work", 100), reading("second", 10), reading("system-codex", 100));
+      const { on } = startAll(), { appended, paseo } = paseoRecorder();
+      await on.get("agent.turn_ended")!(ended(), { paseo });
+      expect(rows(appended)).toEqual([expect.objectContaining({ data: expect.objectContaining({ state: "none", fromId: "work", toId: null }) })]);
+    } finally { controller.draining.clear(); }
+  });
+  it("still judges the agent's own account when it is the one being released", async () => {
+    controller.draining.add("work");
+    try {
+      const { on } = startAll(), { appended, paseo } = paseoRecorder();
+      await on.get("agent.turn_ended")!(ended(), { paseo });
+      expect(rows(appended)[0].data).toMatchObject({ state: "offered", fromId: "work", toId: "second" });
+    } finally { controller.draining.clear(); }
   });
   it("says so when no other account has room", async () => {
     readings(reading("work", 100), reading("second", 100), reading("system-codex", 100));
@@ -701,5 +723,37 @@ describe("a turn that fails on a used-up account", () => {
     const { handlers } = startAll();
     await expect(handlers.get("accounts.auto-failover")!({ provider: "codex", enabled: true }, { paseo: {} })).resolves.toEqual({});
     expect(controller.registry.autoFailover).toEqual({ claude: false, codex: true });
+  });
+});
+
+describe("releasing an account's agents", () => {
+  afterEach(() => { controller.releasePlan.mockClear(); controller.releaseAccount.mockReset().mockResolvedValue({ results: [], released: true }); controller.instance.ensureRuntime.mockClear(); vi.restoreAllMocks(); });
+  it("registers the plan and the release, each after the runtime is ready", async () => {
+    const { handlers } = startAll(), paseo = {};
+    await expect(handlers.get("accounts.release-plan")!({ accountId: "work" }, { paseo })).resolves.toEqual({ agents: [], targets: [] });
+    expect(controller.releasePlan).toHaveBeenCalledWith(paseo, "work");
+    const agents = [{ agentId: "agent-1", action: "switch", toAccountId: "second" }];
+    await expect(handlers.get("accounts.release")!({ accountId: "work", agents, purpose: "signIn" }, { paseo })).resolves.toEqual({ results: [], released: true });
+    expect(controller.releaseAccount).toHaveBeenCalledWith(paseo, "work", agents, "signIn", expect.any(Function));
+    expect(controller.instance.ensureRuntime).toHaveBeenCalledTimes(2);
+  });
+  it("passes refusals through and hides any other error behind a generic one", async () => {
+    const { handlers } = startAll(), log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const input = { accountId: "work", agents: [{ agentId: "agent-1", action: "archive" }] };
+    controller.releaseAccount.mockRejectedValueOnce(new SwitchRefusal("Agents are already being moved off this account."));
+    await expect(handlers.get("accounts.release")!(input, { paseo: {} })).rejects.toThrow("Agents are already being moved off this account.");
+    controller.releaseAccount.mockRejectedValueOnce(new Error("EACCES: /profiles/work/registry.json"));
+    const hidden = await handlers.get("accounts.release")!(input, { paseo: {} }).catch((error: Error) => error);
+    expect(hidden.message).toBe("The release failed; the plugin log has details.");
+    controller.releasePlan.mockRejectedValueOnce(new Error("EACCES: /profiles/work"));
+    await expect(handlers.get("accounts.release-plan")!({ accountId: "work" }, { paseo: {} })).rejects.toThrow("The release failed; the plugin log has details.");
+    expect(log.mock.calls.flat().join(" ")).toContain("EACCES");
+  });
+  it("adds the switch note for each agent the release moves", async () => {
+    controller.releaseAccount.mockImplementationOnce(async (...args: unknown[]) => { (args[4] as (agentId: string, fromId: string | null, toId: string) => void)("agent-1", "work", "second"); return { results: [], released: true }; });
+    const { handlers } = startAll(), { appended, paseo } = paseoRecorder();
+    await handlers.get("accounts.release")!({ accountId: "work", agents: [{ agentId: "agent-1", action: "switch", toAccountId: "second" }] }, { paseo });
+    await vi.waitFor(() => expect(appended.map(entry => entry.item.data)).toEqual([{ kind: "switched", from: "Work", to: "Second", reason: null }]));
+    expect(controller.refresh).toHaveBeenCalledWith("second");
   });
 });
