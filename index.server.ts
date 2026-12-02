@@ -22,6 +22,7 @@ const reason=(error:unknown)=>error instanceof Error?error.message:String(error)
 // What a failover row shows for a failure that is not one of the switch service's own refusals: their messages are
 // written for the user, any other error's may carry paths or internals.
 const SWITCH_FAILED="The switch failed; the plugin log has details.";
+const RELEASE_FAILED="The release failed; the plugin log has details.";
 
 export default function contribute(server:PluginServerContext){
  const controller=new AccountController();
@@ -36,6 +37,21 @@ export default function contribute(server:PluginServerContext){
  server.handle(rpc.addAccount,async({provider,label},{paseo})=>{await controller.ensureRuntime(paseo);return controller.add(provider,label);});
  server.handle(rpc.renameAccount,async({accountId,label})=>{await controller.ready;return controller.store.change(r=>{const a=accountFrom(r,accountId);a.label=label;return rpc.AccountSchema.parse(a);});});
  server.handle(rpc.removeAccount,async({accountId},{paseo})=>{await controller.remove(accountId,paseo);return{};});
+ // Only refusals, written for the user, reach the client as they are; any other error may carry paths or internals.
+ const released=<T,>(what:string,accountId:string,run:()=>Promise<T>)=>run().catch(error=>{
+  if(error instanceof SwitchRefusal)throw error;
+  console.error(`Could not ${what} for account ${accountId}: ${reason(error)}`);
+  throw new Error(RELEASE_FAILED);
+ });
+ server.handle(rpc.releasePlan,async({accountId},{paseo})=>released("plan the release",accountId,async()=>{await controller.ensureRuntime(paseo);return controller.releasePlan(paseo,accountId);}));
+ server.handle(rpc.releaseAccount,async({accountId,agents,purpose},{paseo})=>released("release agents",accountId,async()=>{
+  await controller.ensureRuntime(paseo);
+  // Each moved agent gets the note an ordinary switch writes, naming the accounts as the registry has them now.
+  return controller.releaseAccount(paseo,accountId,agents,purpose,(agentId,fromId,toId)=>{
+   void controller.usage.refresh(toId).catch(()=>{});
+   void note(agentId,async()=>{const state=await controller.store.read(),to=labelOf(state,toId);return to?{kind:"switched",from:labelOf(state,fromId),to,reason:null}:null;}).then(n=>n&&appendAccountNote(paseo,agentId,n));
+  });
+ }));
  server.handle(rpc.setFallback,async({provider,enabled})=>{await controller.ready;await controller.store.change(r=>{r.fallback[provider]=enabled;});return{};});
  server.handle(rpc.setDefaultAccount,async({provider,accountId},{paseo})=>{await controller.ensureRuntime(paseo);await controller.setDefault(provider,accountId);return{};});
  server.handle(rpc.startLogin,async({accountId,mode},{paseo})=>{await controller.ensureRuntime(paseo);return controller.startLogin(paseo,accountId,mode);});
@@ -202,8 +218,9 @@ export default function contribute(server:PluginServerContext){
    // A switch may have started or finished during those reads; from here to the row nothing awaits.
    const latest=await controller.store.read();
    if(settled(latest)||boundAccount(latest,agent.id,provider)!==fromId)return;
+   // An account agents are being moved off is no failover target; the agent's own stays, as the evidence of its exhaustion.
    const model=snapshot?.agent.runtimeInfo?.model||snapshot?.agent.model||null,now=Date.now();
-   const decision=failoverDecision({currentId:fromId,accounts:latest.accounts.filter(a=>a.provider===provider),usage,model,now});
+   const decision=failoverDecision({currentId:fromId,accounts:latest.accounts.filter(a=>a.provider===provider&&(a.id===fromId||!controller.isDraining(a.id))),usage,model,now});
    if(!decision)return;
    const offer=decision.kind==="offer"?latest.accounts.find(a=>a.id===decision.toId):undefined;
    const row:FailoverRow={rowId,state:offer?"offered":"none",from,fromId,to:offer?.label??null,toId:offer?.id??null,resetsAt:decision.resetsAt,error:null};

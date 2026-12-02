@@ -5,7 +5,7 @@ import { join, dirname, resolve } from "node:path";
 import { lstat, readFile, realpath, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./paseo-api";
-import { AccountSchema, missingCli, type LoginSession, type Provider } from "../shared/contracts";
+import { AccountSchema, missingCli, type LoginSession, type Provider, type ReleaseAction, type ReleaseItem, type ReleasePlan, type ReleasePurpose, type ReleaseRequestItem, type ReleaseResult } from "../shared/contracts";
 import { AccountStore, accountFrom, boundAccount, type Registry, type StoredAccount, type StoredBinding } from "./store";
 import { prepareProfile } from "./profiles";
 import { accountCommand, accountEnvironment, launchLogin, probeAccount, removeAccountCredentials } from "./auth";
@@ -35,9 +35,16 @@ const CREATION_WAIT=600000;
 const STARTED=["idle","running"],STARTED_FOR_FAILOVER=[...STARTED,"error"];
 // An agent in these states may be using its account's profile right now.
 const ACTIVE=["running","initializing"];
+// What a release reports for a failure that is not a refusal written for the user; the cause goes to the plugin log.
+const RELEASE_FAILED="The release failed; the plugin log has details.";
 /** Whether a binding holds account `id`, current, launching or selected: what account removal checks. */
 function references(binding:StoredBinding,id:string):boolean{
  return binding.currentAccountId===id||binding.launchAccountId===id||binding.pendingAccountId===id;
+}
+/** Whether a binding keeps account `id`'s sign-in from starting: a CLI may run, or start, on its profile. A selection alone
+ * does not, unless the agent's own account is unknown and the selection is the last word on it. */
+function blocksSignIn(binding:StoredBinding,id:string):boolean{
+ return binding.currentAccountId===id||binding.launchAccountId===id||binding.currentAccountId===null&&binding.pendingAccountId===id;
 }
 export class AccountController {
  readonly store:AccountStore;
@@ -49,6 +56,10 @@ export class AccountController {
  private readonly renewals=new Map<string,number>();
  private readonly switches=new Map<PaseoApi,SwitchService>();
  private readonly applying=new Set<string>();
+ // Accounts whose agents a release is moving off. In memory: a release lives in one request, and a restart ends it.
+ private readonly draining=new Set<string>();
+ /** How long a release waits for an archived agent and its CLI to stop; tests shorten it. */
+ releaseTiming={archiveWaitMs:15_000,pollMs:250};
  private runtimeReady:Promise<void>|undefined;
  private readonly quotaFlights=new Map<string,Promise<QuotaAccount[]>>();
  private integrationChanging=false;
@@ -151,7 +162,7 @@ export class AccountController {
    // that started the CLI meanwhile keeps the account.
    for(const id of released)if(await this.launchMayRun(id))released.delete(id);
    r.bindings=r.bindings.filter(binding=>{
-    const unchanged=captured.get(binding.agentId)===JSON.stringify(binding)&&!this.applying.has(binding.agentId)&&binding.status!=="switching";
+    const unchanged=this.unchangedBinding(captured.get(binding.agentId),binding);
     if(released.has(binding.agentId)&&unchanged)return false;
     if(existing.has(binding.agentId)){binding.registrationObserved=true;return true;}
     if(!unchanged)return true;
@@ -182,6 +193,119 @@ export class AccountController {
   catch(error){return (error as NodeJS.ErrnoException).code!=="ENOENT";}
   if(typeof pid!=="number"||!Number.isInteger(pid)||pid<=0)return true;
   return await receiptProcessRuns(pid,at);
+ }
+ /** Whether a binding is still as `captured` recorded it and no switch holds it: only such a binding may be dropped. */
+ private unchangedBinding(captured:string|undefined,binding:StoredBinding):boolean{
+  return captured===JSON.stringify(binding)&&!this.applying.has(binding.agentId)&&binding.status!=="switching";
+ }
+ /** Whether agents are being moved off the account; failover offers no such account. */
+ isDraining(id:string):boolean{return this.draining.has(id);}
+ private releasable(state:Registry,id:string):StoredAccount{
+  const account=state.accounts.find(a=>a.id===id);
+  if(!account)throw new SwitchRefusal("Account not found.");
+  if(account.source!=="managed")throw new SwitchRefusal("Agents on the Current CLI hold no plugin profile; there is nothing to release.");
+  return account;
+ }
+ /** Accounts an agent can be moved to: the provider's others, the Current CLI among them, unless known to be signed out.
+  * An unchecked one is offered: the switch checks the account itself before it reloads the agent. */
+ private releaseTargets(state:Registry,account:StoredAccount){
+  return state.accounts.filter(a=>a.provider===account.provider&&a.id!==account.id&&!this.draining.has(a.id)&&!a.loginToken&&(a.authStatus==="ready"||a.authStatus==="unknown")).map(a=>({accountId:a.id,label:a.label}));
+ }
+ /** What can free one binding's hold on account `id`, judged now. Only an agent Paseo reports idle can be moved or
+  * archived: a running, starting or switching one may be using the profile, and an unknown one may be too. An archived
+  * agent needs nothing: removal and sign-in release it themselves once its CLI has stopped. */
+ private async releaseItem(paseo:PaseoApi,binding:StoredBinding,id:string,movable:boolean,archived:ReadonlySet<string>):Promise<ReleaseItem>{
+  const role=binding.currentAccountId===id?"current":binding.launchAccountId===id?"launching":"pending";
+  const base={agentId:binding.agentId,role,blocksSignIn:blocksSignIn(binding,id)} as const;
+  const none=(state:ReleaseItem["state"],reason:string,title:string|null=null):ReleaseItem=>({...base,title,state,actions:[],reason});
+  if(this.applying.has(binding.agentId)||binding.status==="switching")return none("switching","Switching…");
+  const ref=paseo.agents.ref(binding.agentId);
+  const live=await ref.refresh().catch(()=>null),title=live?.agent.title??null;
+  if(archived.has(binding.agentId)||live?.agent.archivedAt)return none("archived","Archived — removing the account or signing in again releases it once it has stopped.",title);
+  const busy=!!live&&(ACTIVE.includes(live.agent.status)||!!live.agent.activeTurn||live.agent.pendingPermissions.length>0);
+  // A selection alone runs nothing on the profile, so it can always be cleared.
+  if(role==="pending")return{...base,title,state:!live?"unknown":busy?"busy":"idle",actions:["clearPending"],reason:null};
+  if(!binding.registrationObserved&&binding.currentAccountId===null)return none("creating","Starting — try again in a few minutes.",title);
+  if(!live)return none("unknown","Paseo did not report this agent — try again shortly.");
+  if(busy)return none("busy","Running — wait for it to finish.",title);
+  // A host before the SDK's agent archive cannot archive for the plugin.
+  const actions:ReleaseAction[]=[...(movable?["switch" as const]:[]),...(typeof (ref as {archive?:unknown}).archive==="function"?["archive" as const]:[])];
+  return{...base,title,state:"idle",actions,reason:actions.length?null:"No other signed-in account to move it to."};
+ }
+ /** The agents that hold a managed account, each with what can release it, and the accounts they can move to. */
+ async releasePlan(paseo:PaseoApi,id:string):Promise<ReleasePlan>{
+  await this.ready;
+  this.releasable(await this.store.read(),id);
+  const archived=await this.reconcileDeletedAgents(paseo);
+  const state=await this.store.read(),targets=this.releaseTargets(state,this.releasable(state,id));
+  return{agents:await Promise.all(state.bindings.filter(b=>references(b,id)).map(b=>this.releaseItem(paseo,b,id,targets.length>0,archived))),targets};
+ }
+ /** Moves, archives or deselects the named agents, one at a time, so that account `id` can be removed or signed in to again.
+  * Nothing is forced: each agent is judged again before its step, and the removal and sign-in checks still decide.
+  * `released`: no agent but an archived one blocks the purpose any more. `switched` hears of each agent moved, for its note. */
+ async releaseAccount(paseo:PaseoApi,id:string,items:readonly ReleaseRequestItem[],purpose:ReleasePurpose="remove",switched?:(agentId:string,fromId:string|null,toId:string)=>void):Promise<{results:ReleaseResult[];released:boolean}>{
+  // Claimed before any await: a second release, a new agent or a switch onto the account must not slip in meanwhile.
+  if(this.draining.has(id))throw new SwitchRefusal("Agents are already being moved off this account.");
+  if(this.startingLogins.has(id))throw new SwitchRefusal("Sign-in to this account is being prepared. Try again when it finishes.");
+  this.draining.add(id);
+  try{
+   await this.ready;
+   if(new Set(items.map(item=>item.agentId)).size!==items.length)throw new SwitchRefusal("Name each agent once.");
+   if(this.releasable(await this.store.read(),id).loginToken)throw new SwitchRefusal("Finish or cancel the sign-in to this account first.");
+   const archived=await this.reconcileDeletedAgents(paseo);
+   const results:ReleaseResult[]=[];
+   for(const item of items)results.push(await this.releaseOne(paseo,id,item,archived,switched));
+   const state=await this.store.read();
+   return{results,released:!state.bindings.some(b=>!archived.has(b.agentId)&&(purpose==="signIn"?blocksSignIn(b,id):references(b,id)))};
+  }finally{this.draining.delete(id);}
+ }
+ private async releaseOne(paseo:PaseoApi,id:string,request:ReleaseRequestItem,archived:ReadonlySet<string>,switched?:(agentId:string,fromId:string|null,toId:string)=>void):Promise<ReleaseResult>{
+  const {agentId,action}=request,done=(outcome:ReleaseResult["outcome"],error:string|null=null):ReleaseResult=>({agentId,outcome,error});
+  try{
+   const state=await this.store.read(),binding=state.bindings.find(b=>b.agentId===agentId);
+   if(!binding||!references(binding,id))return done("skipped","The agent no longer uses this account.");
+   const targets=this.releaseTargets(state,this.releasable(state,id));
+   const item=await this.releaseItem(paseo,binding,id,targets.length>0,archived);
+   if(!item.actions.includes(action))return done("skipped",item.reason??"The agent changed; choose its action again.");
+   if(action==="clearPending"){
+    const cleared=await this.store.change(r=>{const b=r.bindings.find(b=>b.agentId===agentId);if(!b||b.pendingAccountId!==id||b.status==="switching"||this.applying.has(agentId))return false;b.pendingAccountId=null;return true;});
+    if(!cleared)return done("skipped","The agent's selection changed.");
+   }else if(action==="switch"){
+    const to=request.toAccountId;
+    if(!to||!targets.some(target=>target.accountId===to))throw new SwitchRefusal("Choose another signed-in account to move the agent to.");
+    // The switcher's own switch: the agent must be idle, the account signed in, and the new launch confirmed.
+    await this.switcher(paseo).switchTo(agentId,to);
+    switched?.(agentId,binding.currentAccountId,to);
+   }else{const kept=await this.archiveAndWait(paseo,binding);if(kept)return done("skipped",kept);}
+   const after=(await this.store.read()).bindings.find(b=>b.agentId===agentId);
+   return after&&references(after,id)?done("skipped","The agent still uses this account."):done("released");
+  }catch(error){
+   if(error instanceof SwitchRefusal)return done("failed",error.message);
+   console.error(`Could not release agent ${agentId} from account ${id}: ${error instanceof Error?error.message:String(error)}`);
+   return done("failed",RELEASE_FAILED);
+  }
+ }
+ /** Archives an idle agent, then waits until Paseo reports it archived and stopped and its CLI has exited. Only then is
+  * its binding dropped, and only as it was: unarchived later, the agent starts on the Current CLI. Otherwise the binding
+  * stays and the reason is returned; removal or sign-in releases it once its CLI has stopped. */
+ private async archiveAndWait(paseo:PaseoApi,binding:StoredBinding):Promise<string|null>{
+  const ref=paseo.agents.ref(binding.agentId),captured=JSON.stringify(binding);
+  await ref.archive();
+  const deadline=Date.now()+this.releaseTiming.archiveWaitMs;
+  for(;;){
+   const live=await ref.refresh().catch(()=>null);
+   if(live?.agent.archivedAt&&!ACTIVE.includes(live.agent.status)&&!live.agent.activeTurn&&!await this.launchMayRun(binding.agentId))break;
+   if(Date.now()>=deadline)return "Archived, but Paseo has not confirmed it stopped yet. Try again shortly.";
+   await new Promise(done=>setTimeout(done,this.releaseTiming.pollMs));
+  }
+  // Checked again in the registry's queue, as reconciliation does, so an unarchive that started the CLI keeps the binding.
+  return this.store.change(async r=>{
+   const b=r.bindings.find(b=>b.agentId===binding.agentId);
+   if(!b)return null;
+   if(!this.unchangedBinding(captured,b))return "Archived, but its account changed meanwhile; check it and try again.";
+   if(await this.launchMayRun(binding.agentId))return "Archived, but its CLI started again. Try again once it has stopped.";
+   r.bindings=r.bindings.filter(other=>other!==b);return null;
+  });
  }
  async setDefault(provider:Provider,id:string|null){
   await this.ready;
@@ -259,10 +383,13 @@ export class AccountController {
  }
  async login(paseo:PaseoApi,id:string,workspaceId?:string,mode?:"device"|"browser") {
   await this.ready;
+  if(this.draining.has(id))throw new Error("Agents are still being moved off this account. Try again when that finishes.");
   await this.releaseArchived(paseo,id);
+  // Again after the await: a release may have started meanwhile, and the reservation below is what it checks.
+  if(this.draining.has(id))throw new Error("Agents are still being moved off this account. Try again when that finishes.");
   if(this.startingLogins.has(id))throw new Error("Sign-in is already being prepared.");
   const token=randomUUID();
-  await this.store.change(state=>{const account=accountFrom(state,id);if(account.source!=="managed")throw new Error("Add a separate account for isolated sign-in.");if(account.loginToken)throw new Error("Sign-in is already open. Continue in the Paseo terminal.");if(state.bindings.some(b=>b.currentAccountId===id||b.launchAccountId===id||b.currentAccountId===null&&b.pendingAccountId===id))throw new Error("Switch agents away from this account before signing in again.");account.loginToken=token;account.login=null;});
+  await this.store.change(state=>{const account=accountFrom(state,id);if(account.source!=="managed")throw new Error("Add a separate account for isolated sign-in.");if(account.loginToken)throw new Error("Sign-in is already open. Continue in the Paseo terminal.");if(state.bindings.some(b=>blocksSignIn(b,id)))throw new Error("Switch agents away from this account before signing in again.");account.loginToken=token;account.login=null;});
   this.usage.invalidate(id);
   this.startingLogins.add(id);
   try{
@@ -278,7 +405,10 @@ export class AccountController {
  async startLogin(paseo:PaseoApi,id:string,mode:"device"|"browser"="device"):Promise<LoginSession>{
   await this.ready;
   if(this.disposed)throw new Error("Account sign-in is shutting down. Try again shortly.");
+  if(this.draining.has(id))throw new Error("Agents are still being moved off this account. Try again when that finishes.");
   await this.releaseArchived(paseo,id);
+  // Again after the await: a release may have started meanwhile, and the reservation below is what it checks.
+  if(this.draining.has(id))throw new Error("Agents are still being moved off this account. Try again when that finishes.");
   if(this.startingLogins.has(id))throw new Error("Sign-in is already being prepared.");
   this.startingLogins.add(id);
   const token=randomUUID();
@@ -287,7 +417,7 @@ export class AccountController {
    if(account.loginToken)throw new Error("Sign-in is already open. Continue or cancel the current attempt.");
    if(account.source!=="managed")throw new Error("Add a separate account for isolated sign-in.");
    return await this.logins.start(account,registry,this.store.root,token,mode,async()=>{
-    await this.store.change(state=>{const current=accountFrom(state,id);if(current.loginToken)throw new LoginRefusal("Sign-in is already open. Continue or cancel the current attempt.");if(state.bindings.some(b=>b.currentAccountId===id||b.launchAccountId===id||b.currentAccountId===null&&b.pendingAccountId===id))throw new LoginRefusal("Switch agents away from this account before signing in again.");current.loginToken=token;current.login={sessionId:token,mode:account.provider==="claude"?"browser":mode};});
+    await this.store.change(state=>{const current=accountFrom(state,id);if(current.loginToken)throw new LoginRefusal("Sign-in is already open. Continue or cancel the current attempt.");if(state.bindings.some(b=>blocksSignIn(b,id)))throw new LoginRefusal("Switch agents away from this account before signing in again.");current.loginToken=token;current.login={sessionId:token,mode:account.provider==="claude"?"browser":mode};});
     this.usage.invalidate(id);
     await this.checks.get(id)?.catch(()=>{});
    });
@@ -365,6 +495,7 @@ export class AccountController {
  }
  async remove(id:string,paseo?:PaseoApi) {
   await this.ready;
+  if(this.draining.has(id))throw new Error("Agents are still being moved off this account. Try again when that finishes.");
   if(paseo)await this.releaseArchived(paseo,id);
   const account=accountFrom(await this.store.read(),id);
   await this.store.remove(id,async(account,state)=>{
@@ -394,7 +525,7 @@ export class AccountController {
  switcher(paseo:PaseoApi):SwitchService {
   let service=this.switches.get(paseo);if(service)return service;
   const requireIntegration=async()=>{if(this.integrationChanging)throw new SwitchRefusal("An integration change is still in progress.");await reconcileIntegration(paseo,this.store);if(!(await this.store.read()).integration.enabled)throw new SwitchRefusal("Account integration is no longer active. Check its settings and enable it again.");};
-  service=new SwitchService({store:this.store,applying:this.applying,usage:()=>this.usage.list(),checkAccount:async id=>{await requireIntegration();return this.checkAccount(id);},inspect:async(id)=>{
+  service=new SwitchService({store:this.store,applying:this.applying,draining:this.draining,usage:()=>this.usage.list(),checkAccount:async id=>{await requireIntegration();return this.checkAccount(id);},inspect:async(id)=>{
    const result=await paseo.agents.ref(id).refresh();if(!result)throw new SwitchRefusal("Agent not found.");
    const a=result.agent;
    return{provider:a.provider,busy:a.status==="running"||a.status==="initializing"||!!a.activeTurn||a.pendingPermissions.length>0,archived:!!a.archivedAt};

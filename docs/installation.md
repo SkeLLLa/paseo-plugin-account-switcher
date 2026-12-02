@@ -145,7 +145,7 @@ paseo plugin enable account-switcher --host 127.0.0.1:6767
 | Limits stopped updating and Accounts says Check usage is off | The host's **Check usage** setting is off. The plugin makes no limit requests and offers no switch until it is on again. |
 | Account not confirmed | Select the intended account and apply it again while idle. Check the native agent status if reload still fails. |
 | Limits are stale or unavailable | Read the account error, freshness, and retry time. **Refresh** respects backoff; expired authentication needs sign-in. Unreported values are not inferred. |
-| Remove or sign-in is blocked | Select the account’s visible **Remove** button to see the blockers. Clear its default and pending selections, and switch all bound agents away. Archived agents release the account on sign-in or removal; if one still runs a CLI, wait for it to stop, or restore and switch it. An agent that failed to start holds its account for at least 10 minutes. |
+| Remove or sign-in is blocked | Select the account’s visible **Remove** button to see the blockers. Clear its default, then use **Move agents and remove** to move, archive or clear the selection of each idle bound agent; wait for running or starting agents to finish. Archived agents release the account on sign-in or removal; if one still runs a CLI, wait for it to stop, or restore and switch it. An agent that failed to start holds its account for at least 10 minutes. |
 | Claude says sign-in is unavailable | Read the credential-access error. An inaccessible macOS Keychain is different from signing out; restore access before using **Check sign-in**. See below for background daemons. |
 
 For loading failures:

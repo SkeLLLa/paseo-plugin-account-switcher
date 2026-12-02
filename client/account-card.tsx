@@ -3,14 +3,17 @@ import { Modal } from "@getpaseo/plugin/client/react-native";
 import { SettingsAction, SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { cancelLogin, checkLogin, refreshUsage, removeAccount, renameAccount, setDefaultAccount, startLogin,
-  type Account, type AccountState, type LoginSession, type UsageSnapshot } from "../shared/contracts";
+import { cancelLogin, checkLogin, refreshUsage, releaseAccount, removeAccount, renameAccount, setDefaultAccount, startLogin,
+  type Account, type AccountState, type LoginSession, type ReleasePurpose, type ReleaseResult, type UsageSnapshot } from "../shared/contracts";
 import type { AccountsProps } from "./accounts";
-import { accountRemovalBlockers, signInFeedback } from "./account-state";
-import { body, Button, Field, heading, muted, Notice, QuotaSummary, row, StatusDot, toneColor } from "./components";
-import { useAction } from "./data";
+import { accountRemovalBlockers, defaultReleaseChoice, releaseChoices, releaseNeeded, releaseRequest, releaseRowText, signInFeedback } from "./account-state";
+import { body, Button, Field, heading, muted, Notice, QuotaSummary, row, Segmented, StatusDot, toneColor } from "./components";
+import { useAction, useReleasePlan } from "./data";
 import { accountStatus, errorMessage } from "./format";
 import { accountAvailable, type LoginMode } from "./login";
+
+export const RELEASE_CONFIRMATION = "Each moved agent reloads on its new account and continues its conversation there. Archived agents stop; if unarchived later they start on the Current CLI sign-in. Running and starting agents are not touched.";
+const RELEASE_LABEL: Record<ReleasePurpose, string> = { remove: "Move agents and remove", signIn: "Move agents and sign in again" };
 
 export type SignInActions = { onStarted(account: Account, session: LoginSession): void; onResume(account: Account, sessionId: string): void };
 
@@ -24,11 +27,16 @@ export function AccountCard({ account, state, snapshot, checksOff, now, theme, l
   const cancel = useRpc(cancelLogin);
   const check = useRpc(checkLogin);
   const refresh = useRpc(refreshUsage);
+  const release = useRpc(releaseAccount);
   const action = useAction(host.id, onChanged);
   const [panel, setPanel] = useState<"none" | "manage" | "rename" | "remove">("none");
   const [label, setLabel] = useState(account.label);
   const [notice, setNotice] = useState<ReturnType<typeof signInFeedback> | null>(null);
   useEffect(() => setNotice(null), [account.authStatus]);
+  // Per agent: the choice made in its row's picker, until the dialog closes.
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  const [confirming, setConfirming] = useState<ReleasePurpose | null>(null);
+  const [results, setResults] = useState<ReleaseResult[] | null>(null);
   const isDefault = state.defaults[account.provider] === account.id;
   const inUse = state.bindings.filter(binding => !binding.archived && binding.currentAccountId === account.id).length;
   const pending = state.bindings.filter(binding => !binding.archived && binding.pendingAccountId === account.id).length;
@@ -37,7 +45,47 @@ export function AccountCard({ account, state, snapshot, checksOff, now, theme, l
   const status = accountStatus(account, snapshot);
   const busy = action.isPending;
   const needsLogin = managed && !loginSession && (account.authStatus === "needs_auth" || snapshot?.status === "needs_auth");
-  const blockers = accountRemovalBlockers(account, state);
+  const planQuery = useReleasePlan(host.id, account.id, managed && (panel === "remove" || panel === "manage"));
+  const plan = planQuery.data;
+  const blockers = accountRemovalBlockers(account, state, plan);
+  const open = (next: typeof panel) => { setNotice(null); setChoices({}); setConfirming(null); setResults(null); setPanel(next); };
+  const needed = (purpose: ReleasePurpose) => plan ? releaseNeeded(plan, purpose) : [];
+  const request = (purpose: ReleasePurpose) => plan ? releaseRequest(plan, purpose, item => choices[item.agentId] ?? defaultReleaseChoice(item, plan, state, account)) : null;
+  // The account is removed, or its sign-in started, only once the daemon reports no agent holds it any more.
+  const runRelease = (purpose: ReleasePurpose) => action.run(async () => {
+    const agents = request(purpose);
+    if (!agents) return;
+    setNotice(null); setResults(null);
+    const outcome = await release({ accountId: account.id, agents, purpose });
+    setConfirming(null); setResults(outcome.results);
+    if (!outcome.released) { setNotice({ text: `Some agents still use this account, so it was not ${purpose === "remove" ? "removed" : "signed in again"}.`, tone: "warning" }); return; }
+    if (purpose === "remove") { await remove({ accountId: account.id }); return; }
+    const session = await login({ accountId: account.id });
+    setPanel("none");
+    onStarted(account, session);
+  });
+  const releaseRows = (purpose: ReleasePurpose) => plan ? <View style={{ gap: 8 }}>
+    <Text style={muted(theme)}>Agents using this account</Text>
+    {plan.agents.filter(item => item.state === "archived" || needed(purpose).includes(item)).map(item => {
+      const options = releaseChoices(item, plan), value = choices[item.agentId] ?? defaultReleaseChoice(item, plan, state, account);
+      const result = results?.find(entry => entry.agentId === item.agentId);
+      return <View key={item.agentId} style={{ gap: 4 }}>
+        <Text selectable style={body(theme)}>{releaseRowText(item)}</Text>
+        {options.length && value ? <Segmented theme={theme} label={`Action for ${item.title || item.agentId}`} value={value} options={options} disabled={busy}
+          onChange={next => setChoices({ ...choices, [item.agentId]: next })} /> : item.reason ? <Text style={muted(theme)}>{item.reason}</Text> : null}
+        {result ? <Notice theme={theme} tone={result.outcome === "released" ? "success" : result.outcome === "skipped" ? "warning" : "danger"}>{result.outcome === "released" ? "Released." : result.error ?? "Not released."}</Notice> : null}
+      </View>;
+    })}
+    {confirming === purpose ? <View style={{ gap: 8 }}>
+      <Notice theme={theme} tone="warning">{RELEASE_CONFIRMATION}</Notice>
+      <View style={row}>
+        <Button theme={theme} variant={purpose === "remove" ? "danger" : "primary"} disabled={busy || !request(purpose)} onPress={() => runRelease(purpose)}>{busy ? "Moving agents…" : "Confirm"}</Button>
+        <Button theme={theme} variant="ghost" disabled={busy} onPress={() => setConfirming(null)}>Back</Button>
+      </View>
+    </View> : null}
+  </View> : null;
+  const releaseButton = (purpose: ReleasePurpose, extraBlocked = false) => <Button theme={theme} variant={purpose === "remove" ? "danger" : "primary"}
+    disabled={busy || extraBlocked || confirming === purpose || !request(purpose)} onPress={() => { setResults(null); setConfirming(purpose); }}>{RELEASE_LABEL[purpose]}</Button>;
   const beginLogin = (mode?: LoginMode) => action.run(async () => {
     setNotice(null);
     const result = await login({ accountId: account.id, ...(mode ? { mode } : {}) });
@@ -74,8 +122,8 @@ export function AccountCard({ account, state, snapshot, checksOff, now, theme, l
         {meta ? <Text selectable style={muted(theme)}>{meta}</Text> : null}
       </View>
       <View style={{ ...row, gap: 4 }}>
-        <Button theme={theme} variant="ghost" onPress={() => { setNotice(null); setPanel("manage"); }} label={`Manage ${account.label}`}>Manage</Button>
-        {managed ? <Button theme={theme} variant="danger" disabled={busy} onPress={() => { setNotice(null); setPanel("remove"); }} label={`Remove ${account.label}`}>Remove</Button> : null}
+        <Button theme={theme} variant="ghost" onPress={() => open("manage")} label={`Manage ${account.label}`}>Manage</Button>
+        {managed ? <Button theme={theme} variant="danger" disabled={busy} onPress={() => open("remove")} label={`Remove ${account.label}`}>Remove</Button> : null}
       </View>
     </View>
     {loginSession ? <View style={{ gap: 6 }}>
@@ -102,9 +150,11 @@ export function AccountCard({ account, state, snapshot, checksOff, now, theme, l
             <SettingsAction label="Limits" actionLabel="Refresh" disabled={busy || checksOff || Boolean(loginSession)} onPress={() => action.run(() => refresh({ accountId: account.id }))} />
             {managed ? <SettingsAction label="Account name" actionLabel="Rename" disabled={busy} onPress={() => { setLabel(account.label); setNotice(null); setPanel("rename"); }} /> : null}
           </SettingsCard>
-          {managed && !loginSession && !needsLogin ? <View style={{ gap: 6 }}><Text style={muted(theme)}>Sign in again</Text><View style={row}>{loginButtons()}</View></View> : null}
+          {managed && !loginSession && !needsLogin ? <View style={{ gap: 6 }}><Text style={muted(theme)}>Sign in again</Text>
+            {needed("signIn").length ? <>{releaseRows("signIn")}{confirming === "signIn" ? null : <View style={row}>{releaseButton("signIn")}</View>}</> : <View style={row}>{loginButtons()}</View>}
+          </View> : null}
           {!managed ? <Text style={muted(theme)}>Uses this host’s CLI sign-in. Manage it in the CLI; it cannot be removed here.</Text> : null}
-          {managed ? <Button theme={theme} variant="danger" disabled={busy} onPress={() => { setNotice(null); setPanel("remove"); }}>Remove account</Button> : null}
+          {managed ? <Button theme={theme} variant="danger" disabled={busy} onPress={() => open("remove")}>Remove account</Button> : null}
         </> : panel === "rename" ? <View style={{ gap: 12 }}>
           <Field theme={theme} value={label} onChangeText={setLabel} maxLength={80} accessibilityLabel={`New name for ${account.label}`} placeholder="Account name" autoCapitalize="sentences" autoFocus onSubmitEditing={saveName} />
           <View style={row}><Button theme={theme} variant="primary" disabled={busy || !label.trim()} onPress={saveName}>Save</Button><Button theme={theme} variant="ghost" disabled={busy} onPress={() => setPanel("manage")}>Cancel</Button></View>
@@ -112,10 +162,13 @@ export function AccountCard({ account, state, snapshot, checksOff, now, theme, l
           <Text style={body(theme)}>This removes the saved sign-in from Paseo. You can add the account again later.</Text>
           {blockers.map(message => <Notice key={message} theme={theme} tone="warning">{message}</Notice>)}
           {isDefault ? <Button theme={theme} disabled={busy} onPress={() => changeDefault(false)}>Clear default</Button> : null}
-          <View style={row}>
-            <Button theme={theme} variant="danger" disabled={busy || blockers.length > 0} onPress={() => action.run(() => remove({ accountId: account.id }))}>{busy ? "Removing…" : "Remove account"}</Button>
+          {managed && !plan && planQuery.isLoading ? <Text style={muted(theme)}>Checking the agents that use this account…</Text> : null}
+          {needed("remove").length ? releaseRows("remove") : null}
+          {confirming === "remove" ? null : <View style={row}>
+            {needed("remove").length ? releaseButton("remove", blockers.length > 0)
+              : <Button theme={theme} variant="danger" disabled={busy || blockers.length > 0 || (managed && !plan && planQuery.isLoading)} onPress={() => action.run(() => remove({ accountId: account.id }))}>{busy ? "Removing…" : "Remove account"}</Button>}
             <Button theme={theme} variant="ghost" disabled={busy} onPress={() => setPanel("none")}>Cancel</Button>
-          </View>
+          </View>}
         </>}
         {notice ? <Notice theme={theme} tone={notice.tone}>{notice.text}</Notice> : null}
         {action.error ? <Notice theme={theme} tone="danger">{errorMessage(action.error)}</Notice> : null}

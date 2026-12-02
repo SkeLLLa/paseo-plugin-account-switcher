@@ -85,3 +85,26 @@ export const applyFailover = defineRpc({ name: "failover.apply", input: z.object
 export const setIntegration = defineRpc({ name: "integration.set", input: z.object({ enabled: z.boolean() }), output: StateSchema });
 export const listUsage = defineRpc({ name: "usage.list", input: z.object({ visible: z.boolean().optional() }), output: z.object({ accounts: z.array(UsageSnapshotSchema), checksOff: z.boolean().optional() }) });
 export const refreshUsage = defineRpc({ name: "usage.refresh", input: z.object({ accountId: z.string().optional() }), output: z.object({ accounts: z.array(UsageSnapshotSchema), checksOff: z.boolean().optional() }) });
+// Frees a managed account that agents hold, so it can be removed or signed in to again. The plan comes from the daemon:
+// only it sees the account an agent is being launched on. `blocksSignIn`: the reference also keeps a new sign-in from
+// starting; a mere selection does not while the agent's own account is known.
+export const ReleaseActionSchema = z.enum(["switch", "archive", "clearPending"]);
+export type ReleaseAction = z.infer<typeof ReleaseActionSchema>;
+export const ReleaseItemSchema = z.object({
+  agentId: z.string(), title: z.string().nullable(),
+  role: z.enum(["current", "launching", "pending"]),
+  state: z.enum(["idle", "busy", "creating", "switching", "unknown", "archived"]),
+  actions: z.array(ReleaseActionSchema), reason: z.string().nullable(), blocksSignIn: z.boolean(),
+});
+export type ReleaseItem = z.infer<typeof ReleaseItemSchema>;
+export const ReleasePlanSchema = z.object({ agents: z.array(ReleaseItemSchema), targets: z.array(z.object({ accountId: z.string(), label: z.string() })) });
+export type ReleasePlan = z.infer<typeof ReleasePlanSchema>;
+export const ReleaseRequestItemSchema = z.object({ agentId: z.string().min(1), action: ReleaseActionSchema, toAccountId: z.string().min(1).optional() });
+export type ReleaseRequestItem = z.infer<typeof ReleaseRequestItemSchema>;
+export const ReleaseResultSchema = z.object({ agentId: z.string(), outcome: z.enum(["released", "skipped", "failed"]), error: z.string().nullable() });
+export type ReleaseResult = z.infer<typeof ReleaseResultSchema>;
+export const ReleasePurposeSchema = z.enum(["remove", "signIn"]);
+export type ReleasePurpose = z.infer<typeof ReleasePurposeSchema>;
+export const releasePlan = defineRpc({ name: "accounts.release-plan", input: AccountId, output: ReleasePlanSchema });
+// `released`: no agent blocks the `purpose` (removal by default) any more. The removal and sign-in checks still decide.
+export const releaseAccount = defineRpc({ name: "accounts.release", input: AccountId.extend({ agents: z.array(ReleaseRequestItemSchema).min(1).max(100), purpose: ReleasePurposeSchema.optional() }), output: z.object({ results: z.array(ReleaseResultSchema), released: z.boolean() }) });

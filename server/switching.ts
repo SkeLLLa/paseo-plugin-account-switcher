@@ -13,6 +13,9 @@ export interface SwitchDependencies {
  /** Last known limits; read from the cache, so creating an agent never waits for a provider. */
  usage?:()=>Promise<UsageSnapshot[]>;
  applying?:Set<string>;
+ /** Accounts whose agents are being moved off so the account can be removed or signed in again: no agent may be
+  * selected, switched, started or failed over onto one of them meanwhile. */
+ draining?:ReadonlySet<string>;
  receiptTimeoutMs?:number;
 }
 /** A switch refused for a reason written for the user: the chat may show its message. Any other error may carry
@@ -30,10 +33,13 @@ async function confirmLaunch(root:string,agentId:string,accountId:string,token:s
 }
 export class SwitchService {
  private applying:Set<string>;
+ private draining:ReadonlySet<string>;
  private receiptTimeoutMs:number;
- constructor(private readonly deps:SwitchDependencies){this.applying=deps.applying??new Set();this.receiptTimeoutMs=deps.receiptTimeoutMs??15_000;}
+ constructor(private readonly deps:SwitchDependencies){this.applying=deps.applying??new Set();this.draining=deps.draining??new Set();this.receiptTimeoutMs=deps.receiptTimeoutMs??15_000;}
+ private refuseDraining(accountId:string|null|undefined){if(accountId&&this.draining.has(accountId))throw new SwitchRefusal("Agents are being moved off this account. Choose another account.");}
  async prepare(agentId:string,accountId:string|null):Promise<Binding>{
    if(this.applying.has(agentId))throw new SwitchRefusal("An account switch is already in progress.");
+   this.refuseDraining(accountId);
    const agent=await this.deps.inspect(agentId);
    if(agent.archived)throw new SwitchRefusal("The agent is archived.");
    if(agent.provider!=="claude"&&agent.provider!=="codex")throw new SwitchRefusal("Only Claude and Codex are supported.");
@@ -53,6 +59,7 @@ export class SwitchService {
      if(!selected?.pendingAccountId)throw new SwitchRefusal("Select an account first.");
      if(expected&&selected.pendingAccountId!==expected)throw new SwitchRefusal("The account selection changed; try again.");
      const target=accountFrom(state,selected.pendingAccountId);
+     this.refuseDraining(target.id);
      // Without the launcher in its command, the provider would never confirm the new account.
      if(!state.integration.providers.includes(target.provider))throw new SwitchRefusal(`Account switching is off for ${cliName[target.provider]}. Enable integration again to include it.`);
      if(target.loginToken)throw new SwitchRefusal("Finish signing in to the selected account first.");
@@ -61,7 +68,7 @@ export class SwitchService {
      const {authStatus}=await this.deps.checkAccount(target.id);
      if(authStatus!=="ready")throw new SwitchRefusal(authStatus==="needs_auth"?"Sign in to the selected account first.":"Cannot verify the selected account's sign-in. Check its credentials in Accounts, then try again.");
      await assertIdle();
-     previous=await store.change(r=>{const b=r.bindings.find(b=>b.agentId===agentId);if(!r.integration.enabled||!b||b.pendingAccountId!==target.id||b.status==="switching")throw new SwitchRefusal("The account selection changed; try again.");if(accountFrom(r,target.id).loginToken)throw new SwitchRefusal("Account sign-in is still in progress.");const old=structuredClone(b);b.status="switching";b.error=null;b.launchAccountId=target.id;b.launchToken=token;return old;});
+     previous=await store.change(r=>{const b=r.bindings.find(b=>b.agentId===agentId);if(!r.integration.enabled||!b||b.pendingAccountId!==target.id||b.status==="switching")throw new SwitchRefusal("The account selection changed; try again.");if(accountFrom(r,target.id).loginToken)throw new SwitchRefusal("Account sign-in is still in progress.");this.refuseDraining(target.id);const old=structuredClone(b);b.status="switching";b.error=null;b.launchAccountId=target.id;b.launchToken=token;return old;});
      switching?.();
      await this.deps.reload(agentId);
      if(!await confirmLaunch(store.root,agentId,target.id,token,this.receiptTimeoutMs))throw new SwitchRefusal("The new account did not confirm its launch.");
@@ -104,7 +111,7 @@ export class SwitchService {
    }
  }
  /** Binds a new agent to the default account, or to the next usable one when provider data shows the default would fail. */
- async bindNewAgent(agentId:string,provider:Provider,model:string|null=null,requested:string|null=null):Promise<{accountId:string;defaultId:string|null;reason:Blocker|"sign-in"|"unverified"|"requested"|null}|undefined>{
+ async bindNewAgent(agentId:string,provider:Provider,model:string|null=null,requested:string|null=null):Promise<{accountId:string;defaultId:string|null;reason:Blocker|"sign-in"|"unverified"|"requested"|"releasing"|null}|undefined>{
    const state=await this.deps.store.read();
    if(requested!==null)return this.bindRequested(state,agentId,provider,requested);
    if(!state.integration.enabled||!state.integration.providers.includes(provider)||state.bindings.some(b=>b.agentId===agentId))return;
@@ -112,23 +119,28 @@ export class SwitchService {
    const account=accountFrom(state,selected);
    if(account.provider!==provider)throw new SwitchRefusal("The default account belongs to another provider.");
    if(account.loginToken)throw new SwitchRefusal("Default account sign-in is still in progress.");
+   // A default being released may not take new agents; with fallback off nothing else may either.
+   if(!state.fallback[provider])this.refuseDraining(selected);
    const usage=await this.deps.usage?.().catch(()=>[])??[];
    const evidence={defaultId:selected,accounts:state.accounts.filter(a=>a.provider===provider),usage,model,now:Date.now()};
    let chosen:string|undefined,defaultStatus:string|undefined;
    // With fallback off the default is binding, as before 0.7: the agent starts there or not at all.
+   let draining=false;
    for(const id of state.fallback[provider]?launchOrder(evidence):[selected]){
+     if(this.draining.has(id)){if(id===selected)draining=true;continue;}
      const {authStatus}=await this.deps.checkAccount(id);
      if(id===selected)defaultStatus=authStatus;
      if(authStatus==="ready"){chosen=id;break;}
    }
-   if(!chosen)throw new SwitchRefusal("The default account requires authentication. Sign in or select another default account.");
+   if(!chosen)throw new SwitchRefusal(draining?"Agents are being moved off the default account and no other account is signed in. Try again when that finishes.":"The default account requires authentication. Sign in or select another default account.");
    // Only the official probe's `needs_auth` means sign-in; a timeout or an unknown answer is reported as unverified.
-   const reason=chosen===selected?null:defaultBlocker(evidence)??(defaultStatus==="needs_auth"?"sign-in":"unverified");
+   const reason=chosen===selected?null:draining?"releasing":defaultBlocker(evidence)??(defaultStatus==="needs_auth"?"sign-in":"unverified");
    if(reason)console.log(`New agent ${agentId}: the default ${provider} account would fail (${reason}); starting on account ${chosen}.`);
    const bound=await this.deps.store.change(r=>{
      if(!r.integration.enabled||!r.integration.providers.includes(provider)||r.bindings.some(b=>b.agentId===agentId))return;
      if(r.defaults[provider]!==selected)throw new SwitchRefusal("The default account changed; create the agent again.");
      if(accountFrom(r,chosen).loginToken)throw new SwitchRefusal("Account sign-in is still in progress.");
+     this.refuseDraining(chosen);
      r.bindings.push({agentId,provider,currentAccountId:null,pendingAccountId:null,launchAccountId:chosen,launchToken:randomUUID(),status:"ready",error:null,registrationObserved:false,boundAt:new Date().toISOString()});
      return true;
    });
@@ -148,6 +160,7 @@ export class SwitchService {
    const keepDefault=(r:Registry)=>{const selected=r.defaults[provider];if(selected&&!r.fallback[provider]&&selected!==account.id)throw new SwitchRefusal(`${cliName[provider]} always uses its default account, so the agent cannot start on ${account.label}. Choose Start on another account in Accounts to allow it.`);};
    keepDefault(state);
    if(account.loginToken)throw new SwitchRefusal(`Sign-in to ${account.label} is still in progress.`);
+   if(this.draining.has(account.id))throw new SwitchRefusal(`Agents are being moved off ${account.label}, so the agent cannot start on it.`);
    const {authStatus}=await this.deps.checkAccount(account.id);
    if(authStatus!=="ready")throw new SwitchRefusal(`${account.label} requires authentication. Sign in to it, or start the agent on another account.`);
    const defaultId=state.defaults[provider]??null;
@@ -158,6 +171,7 @@ export class SwitchService {
      const current=r.accounts.find(a=>a.id===account.id);
      if(!current)throw new SwitchRefusal(`${account.label} was removed; create the agent again.`);
      if(current.loginToken)throw new SwitchRefusal(`Sign-in to ${account.label} is still in progress.`);
+     if(this.draining.has(account.id))throw new SwitchRefusal(`Agents are being moved off ${account.label}, so the agent cannot start on it.`);
      r.bindings.push({agentId,provider,currentAccountId:null,pendingAccountId:null,launchAccountId:account.id,launchToken:randomUUID(),status:"ready",error:null,registrationObserved:false,boundAt:new Date().toISOString()});
      return true;
    });

@@ -456,3 +456,43 @@ describe("an account named when the agent is created",()=>{
   expect((await launched(store,"bound"))?.launchAccountId).toBe(target.id);
  });
 });
+
+describe("an account that agents are being moved off",()=>{
+ async function drained(){
+  const {store,target}=await fixture(),spare=await store.add("codex","Spare");
+  await store.change(r=>{r.defaults.codex=target.id;for(const a of r.accounts)a.authStatus="ready";});
+  const draining=new Set([target.id]),reload=vi.fn(async(id:string)=>writeReceipt(store,id));
+  return {store,target,spare,draining,reload,service:makeService(store,{draining,reload})};
+ }
+ it("is refused as a switch target, whether selected before or during the release",async()=>{
+  const {store,target,spare,draining,reload,service}=await drained();
+  await expect(service.prepare("agent-1",target.id)).rejects.toThrow(SwitchRefusal);
+  await expect(service.switchTo("agent-1",target.id)).rejects.toThrow("Agents are being moved off this account");
+  draining.clear();
+  await service.prepare("agent-1",target.id);
+  draining.add(target.id);
+  await expect(service.apply("agent-1",target.id)).rejects.toThrow("Agents are being moved off this account");
+  expect(reload).not.toHaveBeenCalled();
+  expect((await store.read()).bindings[0]).toMatchObject({currentAccountId:"system-codex",status:"ready"});
+  await expect(service.switchTo("agent-1",spare.id)).resolves.toMatchObject({currentAccountId:spare.id});
+ });
+ it("starts a new agent elsewhere when the default is being released, and says why",async()=>{
+  const {store,target,service}=await drained();
+  const bound=await service.bindNewAgent("new-agent","codex");
+  expect(bound).toMatchObject({defaultId:target.id,reason:"releasing"});
+  expect(bound?.accountId).not.toBe(target.id);
+  expect((await store.read()).bindings.find(b=>b.agentId==="new-agent")?.launchAccountId).toBe(bound?.accountId);
+ });
+ it("refuses a new agent when fallback is off and the default is being released",async()=>{
+  const {store,service}=await drained();
+  await store.change(r=>{r.fallback.codex=false;});
+  await expect(service.bindNewAgent("new-agent","codex")).rejects.toThrow(SwitchRefusal);
+  expect((await store.read()).bindings.some(b=>b.agentId==="new-agent")).toBe(false);
+ });
+ it("refuses a new agent that names it",async()=>{
+  const {store,service}=await drained();
+  await expect(service.bindNewAgent("named","codex",null,"Second")).rejects.toThrow("Agents are being moved off Second");
+  expect((await store.read()).bindings.some(b=>b.agentId==="named")).toBe(false);
+  await expect(service.bindNewAgent("spare","codex",null,"Spare")).resolves.toMatchObject({reason:"requested"});
+ });
+});
