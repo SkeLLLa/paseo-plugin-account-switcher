@@ -83,6 +83,10 @@ Closing the dialog leaves **Continue sign-in** on the account. **Cancel sign-in*
 
 If a Claude attempt stays on **Preparing sign-in…** after updating Claude Code, update Account Switcher to 0.11.2 or later, then cancel the attempt and sign in again. The plugin requests Claude Code's full sign-in link to verify that the pasted code belongs to the current attempt.
 
+If Claude shows **sign-in unavailable** after a Mac restarts, open **Keychain Access** on the Mac running Paseo and unlock the **login** keychain. Allow Claude Code to read its credentials if macOS prompts, then select **Check sign-in** in Accounts. The plugin preserves the saved account and its agent bindings while access is unavailable.
+
+If the chat’s **Account** window shows that switching is off, select **Enable switching** there. You can choose an account during a response and apply it after the turn finishes. You can also apply it after a turn ends in error, once any permission requests have cleared.
+
 ### Manage accounts
 
 Open **Manage** for sign-in, limits, default, and rename actions. Each added account has a visible **Remove** button. Its confirmation explains any blockers and offers **Clear default** when needed. The host’s **Current CLI** entries explain why they cannot be removed. Account rows show identity, default status, and counts of current and pending agents.
@@ -102,7 +106,7 @@ To keep the default binding, for example when one provider holds both work and p
 
 Limits come from the plugin's last reading, so creating an agent does not wait for a provider's limits. It does run the official sign-in check for the default, and for each further account it tries.
 
-Before signing in again, switch agents away from that profile. To remove a managed account, clear its default and all current or pending selections first. Removal asks for confirmation. **Archived agents retain their account binding for resume**; restore and switch them before removing the account. **Current CLI** accounts cannot be removed.
+Before signing in again, switch agents away from that profile. To remove a managed account, clear its default and all current or pending selections first. Removal asks for confirmation. Archived agents keep their account for resume until you sign in to it again or remove it; that releases the account from them once their CLI has stopped. A released agent resumes on **Current CLI** and can be switched from the composer. **Current CLI** accounts cannot be removed.
 
 ### Start an agent on a chosen account
 
@@ -120,7 +124,7 @@ On Paseo 0.16 and later, name the account when importing a provider session into
 paseo import <session-id> --provider claude --label 'account-switcher.account=Work'
 ```
 
-The named account must be signed in and allowed by the provider's account switching settings. Paseo refuses the import if the plugin cannot select it. The label applies to the first import. Restoring an archived Paseo agent keeps its existing account.
+The named account must be signed in and allowed by the provider's account switching settings. Paseo refuses the import if the plugin cannot select it. The label applies to the first import. Restoring an archived Paseo agent keeps its existing account, unless that account was signed in again or removed while the agent was archived.
 
 
 ## Switch an existing chat
@@ -192,10 +196,11 @@ Monitoring sends no model messages. The official CLIs own authentication and tok
 
 The plugin also reports to Paseo's own Usage view, as the source **Account Switcher**. A daemon without usage sources skips this; Accounts shows the same limits.
 
-- It lists each managed account that is signed in, with its plan and limit windows. It leaves out the **Current CLI** accounts, which Paseo's own cards already show, any account signed in as the same login as its provider's **Current CLI** account, and accounts that need sign-in or are in the middle of one.
+- It lists each managed account that is signed in, with its plan and limit windows. While **Account switching** is on for a provider, it also reports that provider's **Current CLI** login: Paseo skips its own local-login discovery for wrapper commands such as the plugin's launcher. A saved copy of the same login appears once, under the saved account's name. With account switching off, the **Current CLI** login and its saved copies are left to Paseo's own cards. Accounts that need sign-in or are in the middle of one stay out of the list.
 - It shows the plugin's last reading and sends no request to a provider when you open the view. A reading marked stale in Accounts shows its last values in Paseo's view without the mark. A limit the provider names without a percentage or an amount (Claude lists a few) is left out, as Paseo's own cards leave it out.
 - An agent bound to a managed account gets that account's profile directory in its session environment, so Paseo's usage popover for the agent reads the account the chat really runs on. The environment is set each time the agent's session opens (a new chat, a resume, or a switch), and only while account switching is on for the provider. Agents on **Current CLI** are unchanged and show the login Paseo uses by default.
 - Known limitation: the Usage view can show one managed account twice. Once you open the usage details of an agent on a managed account, Paseo's own Claude or Codex source finds that login through the agent's session and can add its card, such as *Claude · you@example.com*, next to *Account Switcher · Work*. Both cards show the same account. Paseo keeps cards of different sources apart, so the plugin cannot merge them.
+- Older Paseo releases that still discover the current CLI login through a wrapper may show it under both the built-in source and Account Switcher while account switching is on. Both cards refer to the same login; the plugin cannot merge cards from different sources.
 
 ## Update or remove
 
@@ -223,3 +228,5 @@ Automated tests cover the implementation with synthetic accounts and provider re
 - [Paseo plugin reference](https://paseo.sh/docs/plugins/reference)
 
 Licensed under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for bundled dependencies.
+
+Paseo 0.19 requires Node.js `>=22.16.0` on the daemon. When a chat moves to another provider and has a binding to the previous one, the new provider starts on its Current CLI login. Choose an account for the new provider from the composer.
